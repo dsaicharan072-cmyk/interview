@@ -18,7 +18,7 @@ interface MockDB {
   templates: any[];
 }
 
-function getMockDB(): MockDB {
+export function getMockDB(): MockDB {
   const defaultDB: MockDB = {
     currentUser: {
       id: 'demo-student-01',
@@ -115,7 +115,7 @@ function getMockDB(): MockDB {
   }
 }
 
-function saveMockDB(db: MockDB) {
+export function saveMockDB(db: MockDB) {
   try {
     localStorage.setItem(MOCK_STORAGE_KEY, JSON.stringify(db));
   } catch (err) {
