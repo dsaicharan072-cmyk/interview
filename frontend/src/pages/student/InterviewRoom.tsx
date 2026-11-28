@@ -37,6 +37,13 @@ import { useIntegrityMonitoring } from '../../hooks/useIntegrityMonitoring';
 import { audioQueue } from '../../services/audioQueue';
 import { executeInBrowserFallback } from '../../services/browserExecution';
 import { apiRequest } from '../../api/client';
+import {
+  selectQuestionsForSession,
+  evaluateAnswerTurn,
+  buildAndSaveScorecard,
+  type SimQuestion,
+  type QuestionEvalRecord,
+} from '../../services/offlineInterviewEngine';
 
 interface CaptionMessage {
   id: string;
@@ -103,6 +110,21 @@ export const InterviewRoom: React.FC = () => {
     score?: number;
   } | null>(null);
   const [fullScorecard, setFullScorecard] = useState<ScorecardData | null>(null);
+
+  // Offline / Static AI Interview Simulator State
+  const [simMode, setSimMode] = useState(false);
+  const simModeRef = useRef(false);
+  const simQuestionsRef = useRef<SimQuestion[]>([]);
+  const simIndexRef = useRef(0);
+  const simFollowUpRef = useRef(false);
+  const simRecordsRef = useRef<QuestionEvalRecord[]>([]);
+  const simConfigRef = useRef<any>({ domain: 'dsa', topics: [], question_budget: 4 });
+  const speechRecRef = useRef<any>(null);
+  const [simListening, setSimListening] = useState(false);
+  const captionsRef = useRef<CaptionMessage[]>([]);
+  useEffect(() => {
+    captionsRef.current = captions;
+  }, [captions]);
 
   const fetchFullScorecard = useCallback(async (scId?: string) => {
     try {
@@ -302,6 +324,7 @@ export const InterviewRoom: React.FC = () => {
     ws.onclose = (event) => {
       if (wsRef.current !== ws) return;
       if (!isMountedRef.current) return;
+      if (simModeRef.current) return;
       setIsConnected(false);
       setIsConnecting(false);
 
@@ -324,6 +347,12 @@ export const InterviewRoom: React.FC = () => {
         return;
       }
 
+      // If initial WebSocket fails (no backend running), fall back seamlessly to AI Simulator
+      if (reconnectAttemptsRef.current === 0) {
+        startOfflineSimulator();
+        return;
+      }
+
       // Unexpected drop: Initiate automatic reconnect with exponential backoff (SPEC §8.3)
       const attempt = reconnectAttemptsRef.current + 1;
       reconnectAttemptsRef.current = attempt;
@@ -341,10 +370,177 @@ export const InterviewRoom: React.FC = () => {
     };
   }, [sessionId]);
 
-  // Connect on mount
+  const startOfflineSimulator = useCallback(async () => {
+    if (simModeRef.current) return;
+    simModeRef.current = true;
+    setSimMode(true);
+    setIsConnecting(false);
+    setIsReconnecting(false);
+    setIsConnected(true);
+    setConnectionError(null);
+    setBrowserFallbackActive(true);
+    setShowTypingFallback(true);
+    setSessionState('IN_PROGRESS');
+
+    let meta: any = {};
+    try {
+      if (sessionId) {
+        meta = await apiRequest<any>(`/interviews/${sessionId}`);
+      }
+    } catch {}
+    simConfigRef.current = meta;
+
+    const picked = selectQuestionsForSession({
+      domain: meta?.domain || 'dsa',
+      topics: meta?.topics || [],
+      question_budget: meta?.question_budget || 4,
+    });
+    simQuestionsRef.current = picked;
+    simIndexRef.current = 0;
+    simFollowUpRef.current = false;
+    simRecordsRef.current = picked.map((q) => ({
+      question: q,
+      answers: [],
+      hintsUsed: 0,
+      skipped: false,
+      codeSubmitted: false,
+      testsPassed: 0,
+      testsTotal: q.visible_tests?.length || 1,
+      score10: 0,
+      matchedKeywords: [],
+    }));
+
+    const first = picked[0];
+    if (first) {
+      handleServerMessageRef.current({
+        type: 'open_editor',
+        question_id: first.id,
+        kind: first.kind,
+        prompt: first.prompt,
+        title: first.title,
+        starter_code: first.starter_code,
+        visible_tests: first.visible_tests,
+        constraints: first.constraints,
+        input_format: first.input_format,
+        output_format: first.output_format,
+      });
+
+      const greeting = `Hi! I'm Aria, your AI Technical Interviewer. We have ${picked.length} questions today. Let's start with Question 1 on ${first.topic}: ${first.prompt}`;
+      handleServerMessageRef.current({
+        type: 'caption',
+        speaker: 'ai',
+        text: greeting,
+      });
+    }
+  }, [sessionId]);
+
+  const finishOfflineInterview = useCallback(() => {
+    setSessionState('SCORING');
+    setTimeout(() => {
+      const sc = buildAndSaveScorecard(
+        sessionId || `sess-${Date.now()}`,
+        sessionMode,
+        simConfigRef.current,
+        simRecordsRef.current,
+        captionsRef.current
+      );
+      setScorecardReady({
+        id: sc.id || 'sc-local',
+        recommendation: sc.overall_recommendation,
+        score: sc.overall_score,
+      });
+      setFullScorecard(sc);
+      setSessionState('COMPLETED');
+    }, 600);
+  }, [sessionId, sessionMode]);
+
+  const advanceOfflineQuestion = useCallback(() => {
+    const nextIdx = simIndexRef.current + 1;
+    if (nextIdx >= simQuestionsRef.current.length) {
+      handleServerMessageRef.current({
+        type: 'caption',
+        speaker: 'ai',
+        text: 'That wraps up all our questions! I am now evaluating your answers and generating your detailed scorecard.',
+      });
+      finishOfflineInterview();
+      return;
+    }
+
+    simIndexRef.current = nextIdx;
+    simFollowUpRef.current = false;
+    const nextQ = simQuestionsRef.current[nextIdx];
+    setHints([]);
+    setRunResult(null);
+    setSubmitResult(null);
+
+    handleServerMessageRef.current({
+      type: 'open_editor',
+      question_id: nextQ.id,
+      kind: nextQ.kind,
+      prompt: nextQ.prompt,
+      title: nextQ.title,
+      starter_code: nextQ.starter_code,
+      visible_tests: nextQ.visible_tests,
+      constraints: nextQ.constraints,
+      input_format: nextQ.input_format,
+      output_format: nextQ.output_format,
+    });
+
+    handleServerMessageRef.current({
+      type: 'caption',
+      speaker: 'ai',
+      text: `Question ${nextIdx + 1} of ${simQuestionsRef.current.length} (${nextQ.topic}): ${nextQ.prompt}`,
+    });
+  }, [finishOfflineInterview]);
+
+  const processOfflineCandidateAnswer = useCallback(
+    (answerText: string) => {
+      const idx = simIndexRef.current;
+      const q = simQuestionsRef.current[idx];
+      const rec = simRecordsRef.current[idx];
+      if (!q || !rec) return;
+
+      handleServerMessageRef.current({
+        type: 'caption',
+        speaker: 'candidate',
+        text: answerText,
+      });
+
+      const { reply, advanceToNext, updatedRecord } = evaluateAnswerTurn(
+        q,
+        answerText,
+        rec,
+        simFollowUpRef.current
+      );
+      simRecordsRef.current[idx] = updatedRecord;
+
+      handleServerMessageRef.current({
+        type: 'caption',
+        speaker: 'ai',
+        text: reply,
+      });
+
+      if (advanceToNext) {
+        setTimeout(() => advanceOfflineQuestion(), 900);
+      } else {
+        simFollowUpRef.current = true;
+      }
+    },
+    [advanceOfflineQuestion]
+  );
+
+  // Connect on mount (activate AI Simulator immediately on static hosts)
   useEffect(() => {
     isMountedRef.current = true;
-    connectWebSocket(false);
+    const isStaticHost =
+      typeof window !== 'undefined' &&
+      (window.location.hostname.includes('github.io') || import.meta.env.PROD);
+
+    if (isStaticHost) {
+      startOfflineSimulator();
+    } else {
+      connectWebSocket(false);
+    }
 
     return () => {
       isMountedRef.current = false;
@@ -579,16 +775,38 @@ export const InterviewRoom: React.FC = () => {
     setIsSubmittingCode(true);
     setSubmitResult(null);
 
-    if (browserFallbackActive) {
+    if (browserFallbackActive || simModeRef.current) {
       try {
         const result = await executeInBrowserFallback(selectedLanguage, code);
+        const passed = result.status === 'passed';
+        const testsTotal = question?.visible_tests?.length || 1;
+        const testsPassed = passed ? testsTotal : 0;
+
         setSubmitResult({
           status: result.status,
-          tests_passed: result.status === 'passed' ? 1 : 0,
-          tests_total: 1,
-          passed: result.status === 'passed',
-          failed_categories: result.status === 'passed' ? [] : ['visible tests'],
+          tests_passed: testsPassed,
+          tests_total: testsTotal,
+          passed,
+          failed_categories: passed ? [] : ['visible tests'],
         });
+
+        if (simModeRef.current) {
+          const idx = simIndexRef.current;
+          const rec = simRecordsRef.current[idx];
+          if (rec) {
+            rec.codeSubmitted = true;
+            rec.testsPassed = testsPassed;
+            rec.testsTotal = testsTotal;
+            rec.score10 = Math.min(10, Math.max(rec.score10, passed ? 8.5 : 5.0));
+          }
+          handleServerMessageRef.current({
+            type: 'caption',
+            speaker: 'ai',
+            text: passed
+              ? 'Your code ran and passed! Feel free to explain your time/space complexity or click Skip/End when ready.'
+              : 'Your code had a runtime or test issue. Review the output panel or explain your approach in the chat.',
+          });
+        }
       } finally {
         setIsSubmittingCode(false);
       }
@@ -619,36 +837,94 @@ export const InterviewRoom: React.FC = () => {
   // Typed Answer Submission
   const handleSendTypedAnswer = () => {
     if (!typedAnswer.trim()) return;
+    const text = typedAnswer.trim();
     handleBargeIn();
-    sendWS({
-      type: 'typed_answer',
-      text: typedAnswer.trim(),
-    });
     setTypedAnswer('');
     setClarifyPrompt(null);
+
+    if (simModeRef.current) {
+      processOfflineCandidateAnswer(text);
+      return;
+    }
+
+    sendWS({
+      type: 'typed_answer',
+      text,
+    });
   };
 
   // 4 Request Buttons (SPEC §8.5)
   const handleRequestHint = () => {
+    if (simModeRef.current) {
+      const idx = simIndexRef.current;
+      const q = simQuestionsRef.current[idx];
+      const rec = simRecordsRef.current[idx];
+      if (q && rec) {
+        const hintIdx = Math.min(rec.hintsUsed, q.hints.length - 1);
+        const hintText = q.hints[hintIdx];
+        rec.hintsUsed += 1;
+        setHints((prev) => [...prev, hintText]);
+        handleServerMessageRef.current({
+          type: 'caption',
+          speaker: 'ai',
+          text: `Hint ${rec.hintsUsed}: ${hintText}`,
+        });
+      }
+      return;
+    }
     sendWS({ type: 'request', kind: 'hint' });
   };
 
   const handleRepeat = () => {
+    if (simModeRef.current) {
+      const q = simQuestionsRef.current[simIndexRef.current];
+      if (q) {
+        handleServerMessageRef.current({
+          type: 'caption',
+          speaker: 'ai',
+          text: `Repeating question: ${q.prompt}`,
+        });
+      }
+      return;
+    }
     sendWS({ type: 'request', kind: 'repeat' });
   };
 
   const handleRephrase = () => {
+    if (simModeRef.current) {
+      const q = simQuestionsRef.current[simIndexRef.current];
+      if (q) {
+        handleServerMessageRef.current({
+          type: 'caption',
+          speaker: 'ai',
+          text: `In simpler terms: ${q.followUpPrompt} Focus on ${q.topic}.`,
+        });
+      }
+      return;
+    }
     sendWS({ type: 'request', kind: 'rephrase' });
   };
 
   const handleSkip = () => {
+    if (simModeRef.current) {
+      const rec = simRecordsRef.current[simIndexRef.current];
+      if (rec && rec.answers.length === 0 && !rec.codeSubmitted) {
+        rec.skipped = true;
+      }
+      advanceOfflineQuestion();
+      return;
+    }
     sendWS({ type: 'request', kind: 'skip' });
   };
 
   // End Interview Action
   const handleEndInterview = () => {
-    sendWS({ type: 'end_interview' });
     setIsEndModalOpen(false);
+    if (simModeRef.current) {
+      finishOfflineInterview();
+      return;
+    }
+    sendWS({ type: 'end_interview' });
   };
 
   // Pre-interview Disclosure Modal Acceptance (Published Mode)
@@ -1016,7 +1292,70 @@ export const InterviewRoom: React.FC = () => {
             )}
             <div className="flex items-center justify-center gap-3">
               {/* Mic / VAD Status Button */}
-              {!userSpeaking ? (
+              {simMode ? (
+                !simListening ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleBargeIn();
+                      const SpeechRec = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+                      if (!SpeechRec) {
+                        setShowTypingFallback(true);
+                        return;
+                      }
+                      try {
+                        const rec = new SpeechRec();
+                        rec.lang = 'en-US';
+                        rec.continuous = true;
+                        rec.interimResults = true;
+                        let finalText = '';
+                        rec.onresult = (event: any) => {
+                          let interim = '';
+                          for (let i = event.resultIndex; i < event.results.length; i++) {
+                            const transcript = event.results[i][0].transcript;
+                            if (event.results[i].isFinal) finalText += transcript + ' ';
+                            else interim += transcript;
+                          }
+                          setTypedAnswer((finalText + interim).trim());
+                        };
+                        rec.onend = () => {
+                          setSimListening(false);
+                        };
+                        rec.onerror = () => {
+                          setSimListening(false);
+                        };
+                        speechRecRef.current = rec;
+                        rec.start();
+                        setSimListening(true);
+                      } catch {
+                        setShowTypingFallback(true);
+                      }
+                    }}
+                    className="flex h-11 items-center gap-2 rounded-full bg-sky-600 px-6 text-xs font-bold text-white shadow-md shadow-sky-600/30 transition-all hover:bg-sky-500"
+                  >
+                    <Mic className="h-4 w-4" />
+                    <span>Speak Answer</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      try {
+                        speechRecRef.current?.stop();
+                      } catch {}
+                      setSimListening(false);
+                      if (typedAnswer.trim()) {
+                        processOfflineCandidateAnswer(typedAnswer.trim());
+                        setTypedAnswer('');
+                      }
+                    }}
+                    className="flex h-11 items-center gap-2 rounded-full bg-rose-600 px-6 text-xs font-bold text-white shadow-md shadow-rose-600/30 transition hover:bg-rose-500 animate-pulse ring-2 ring-rose-300"
+                  >
+                    <MicOff className="h-4 w-4" />
+                    <span>Stop &amp; Submit Voice</span>
+                  </button>
+                )
+              ) : !userSpeaking ? (
                 <button
                   type="button"
                   onClick={async () => {

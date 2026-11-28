@@ -269,12 +269,25 @@ function handleOfflineMockRequest<T = any>(endpoint: string, options: RequestIni
   }
 
   // Practice setup & session initiation
-  if (endpoint.includes('/practice') || endpoint.includes('/interviews')) {
+  if (endpoint.includes('/practice') || endpoint.includes('/interviews') || endpoint.includes('/sessions/practice')) {
+    // Handle GET /interviews/:id
+    const idMatch = endpoint.match(/^\/interviews\/([^/]+)$/);
+    if (idMatch && _method === 'GET') {
+      const existing = (db.interviews || []).find((i: any) => i.id === idMatch[1] || i.session_id === idMatch[1]);
+      if (existing) return existing as T;
+    }
+
+    const sid = `sess-${Date.now()}`;
     const session = {
-      id: `sess-${Date.now()}`,
-      session_id: `sess-${Date.now()}`,
+      id: sid,
+      session_id: sid,
       mode: 'practice',
-      title: 'Technical Coding & System Design Interview',
+      title: `${(body.domain || 'dsa').toUpperCase()} Practice Interview`,
+      domain: body.domain || 'dsa',
+      topics: Array.isArray(body.topics) ? body.topics : ['arrays', 'two pointers & sliding window'],
+      difficulty: body.difficulty || 'medium',
+      seniority: body.seniority || 'fresher',
+      question_budget: body.question_budget || 4,
       status: 'active',
       started_at: new Date().toISOString(),
       room_url: '#',
