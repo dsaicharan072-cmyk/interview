@@ -12,6 +12,34 @@ export interface BrowserExecutionResult {
 }
 
 const DEFAULT_TIMEOUT_MS = 5000;
+let _pyodideInstancePromise: Promise<any> | null = null;
+
+async function getPyodideInstance(): Promise<any> {
+  if (_pyodideInstancePromise) return _pyodideInstancePromise;
+
+  _pyodideInstancePromise = (async () => {
+    if (!(window as any).loadPyodide) {
+      await new Promise<void>((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = 'https://cdn.jsdelivr.net/pyodide/v0.26.4/full/pyodide.js';
+        script.onload = () => resolve();
+        script.onerror = () => reject(new Error('Failed to load Pyodide WebAssembly runtime from CDN.'));
+        document.head.appendChild(script);
+      });
+    }
+    return await (window as any).loadPyodide({
+      stdout: () => {},
+      stderr: () => {},
+    });
+  })();
+
+  try {
+    return await _pyodideInstancePromise;
+  } catch (err) {
+    _pyodideInstancePromise = null;
+    throw err;
+  }
+}
 
 /**
  * Execute JavaScript in an isolated Web Worker with strict timeout enforcement.
@@ -133,21 +161,7 @@ export async function executePythonInBrowser(
   const startTime = performance.now();
 
   try {
-    // Dynamic import of Pyodide script if not already on window
-    if (!(window as any).loadPyodide) {
-      await new Promise<void>((resolve, reject) => {
-        const script = document.createElement('script');
-        script.src = 'https://cdn.jsdelivr.net/pyodide/v0.26.4/full/pyodide.js';
-        script.onload = () => resolve();
-        script.onerror = () => reject(new Error('Failed to load Pyodide WebAssembly runtime from CDN.'));
-        document.head.appendChild(script);
-      });
-    }
-
-    const pyodide = await (window as any).loadPyodide({
-      stdout: (_text: string) => {},
-      stderr: (_text: string) => {},
-    });
+    const pyodide = await getPyodideInstance();
 
     let stdoutBuffer = '';
     let stderrBuffer = '';

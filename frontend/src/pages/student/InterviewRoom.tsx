@@ -731,7 +731,7 @@ export const InterviewRoom: React.FC = () => {
     setIsRunningCode(true);
     setRunResult(null);
 
-    if (browserFallbackActive) {
+    if (browserFallbackActive || simModeRef.current) {
       try {
         const result = await executeInBrowserFallback(selectedLanguage, code, customStdin || '');
         setRunResult({
